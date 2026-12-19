@@ -44,11 +44,6 @@ class LLMConfig:
     def from_env(cls):
         base = (os.getenv("LLM_BASE_URL") or OPENROUTER).strip().rstrip("/")
         key = os.getenv("LLM_API_KEY", "").strip()
-        if base == OPENROUTER and not key:
-            key = os.getenv("OPENROUTER_API_KEY", "").strip()
-            legacy = os.getenv("DASHSCOPE_API_KEY", "").strip()
-            if not key and legacy.startswith("sk-or-"):
-                key = legacy
         model = os.getenv("LLM_MODEL", "")
         limit = os.getenv("LLM_MAX_TOKENS", "").strip()
         try:

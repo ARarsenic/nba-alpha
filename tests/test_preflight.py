@@ -46,12 +46,11 @@ class ClientTests(unittest.TestCase):
         os.environ,
         {
             "LLM_MODEL": "x",
-            "OPENROUTER_API_KEY": "private",
             "LLM_BASE_URL": "https://example.org",
         },
         clear=True,
     )
-    def test_no_provider_key_fallback(self):
+    def test_only_loopback_allows_an_empty_key(self):
         with self.assertRaises(ValueError):
             LLMConfig.from_env()
         os.environ["LLM_BASE_URL"] = "http://localhost:8000/v1"

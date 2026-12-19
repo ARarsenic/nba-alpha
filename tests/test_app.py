@@ -195,18 +195,12 @@ class LedgerTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
-    @patch.dict(
-        os.environ,
-        {"LLM_MODEL": "fixture", "DASHSCOPE_API_KEY": "other-provider"},
-        clear=True,
-    )
-    def test_legacy_key_is_only_for_openrouter(self):
-        with self.assertRaises(ValueError):
+    @patch.dict(os.environ, {"LLM_MODEL": "fixture"}, clear=True)
+    def test_default_endpoint_requires_api_key(self):
+        with self.assertRaisesRegex(ValueError, "LLM_API_KEY"):
             Analyzer.configured()
-        os.environ["DASHSCOPE_API_KEY"] = "sk-or-fixture"
-        self.assertEqual(Analyzer.configured().config.key, "sk-or-fixture")
-        os.environ["OPENROUTER_API_KEY"] = "preferred"
-        self.assertEqual(Analyzer.configured().config.key, "preferred")
+        os.environ["LLM_API_KEY"] = "fixture-key"
+        self.assertEqual(Analyzer.configured().config.key, "fixture-key")
 
     def test_dst_transition(self):
         now = datetime(2026, 3, 8, 1, 50, tzinfo=EASTERN)

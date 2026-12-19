@@ -28,7 +28,7 @@ The examples below assume the virtual environment is active. You can also replac
 | `python main.py settle` | Look up closed markets by condition ID and settle eligible positions. | None |
 | `python main.py schedule` | Run paper trading at 14:00 and settlement at 02:00 US Eastern time each day. | Inference |
 
-The scheduler runs in the foreground. Press Ctrl+C to stop it. `python scheduler.py` starts the same scheduler. It waits for the next scheduled job and does not replay missed jobs. Run missed jobs manually. When daylight saving time skips 02:00, settlement runs at 03:00. Run only one scheduler to avoid duplicate model requests.
+The scheduler runs in the foreground. Press Ctrl+C to stop it. It waits for the next scheduled job and does not replay missed jobs. Run missed jobs manually. When daylight saving time skips 02:00, settlement runs at 03:00. Run only one scheduler to avoid duplicate model requests.
 
 ## Model configuration
 
@@ -44,7 +44,7 @@ Use [.env.example](.env.example) as a reference for your local `.env` file. Keep
 | `LLM_MAX_TOKENS` | Maximum output tokens. | Provider default when blank |
 | `CTG_SESSION_ID` | Optional Cleaning the Glass session ID for matchup statistics. | Disabled when blank |
 
-Remote endpoints require HTTPS. Loopback endpoints allow HTTP and an empty key. Only the default OpenRouter endpoint accepts `OPENROUTER_API_KEY` or a legacy `DASHSCOPE_API_KEY` value starting with `sk-or-` as a fallback. When switching providers, update `LLM_API_KEY` along with the endpoint.
+Remote endpoints require HTTPS. Loopback endpoints allow HTTP and an empty key. When switching providers, update `LLM_API_KEY` along with the endpoint.
 
 ### Before scheduling
 
@@ -62,11 +62,11 @@ Remote endpoints require HTTPS. Loopback endpoints allow HTTP and an empty key. 
 4. **Position sizing.** Each ledger starts with 1,000 simulated units. A position uses 10% of available cash, capped at 50. Stakes below 2 are skipped. Amounts are stored in cents. Pending positions reserve cash. Unique game and condition IDs prevent duplicate entries.
 5. **Settlement.** The market must be closed, both teams must match, and the outcome prices must be 1 and 0. A win earns `stake / entry_price - stake`. A loss costs the stake. Voided, split, or unconfirmed results remain pending. The simulation excludes fees, slippage, and order book depth.
 
-## Storage and migration
+## Storage
 
 The first ledger command creates `data/simulation.db`. For a separate experiment, pass `--db data/experiment.db` to `paper`, `status`, `settle`, and `schedule`. Use the same path for every command in that experiment.
 
-The standalone CLI does not load wallets, authorize funds, or place live orders. It leaves `live_ledger.db`, `paper_ledger.db`, and `keystore.json` untouched. Existing jobs that invoke `main.py` without arguments now perform a read-only scan. To inspect the earlier Clawdbot/OpenClaw implementation, run `git show 74dba21:main.py`.
+The standalone CLI does not load wallets, authorize funds, or place live orders.
 
 ## Development
 
@@ -75,8 +75,8 @@ Inside `nba_alpha/`, `cli.py` handles commands and scheduling, and `pipeline.py`
 ```powershell
 python -m unittest discover -s tests -v
 python -m pip install ruff
-ruff check nba_alpha tests main.py scheduler.py
-ruff format --check nba_alpha tests main.py scheduler.py
+ruff check nba_alpha tests main.py
+ruff format --check nba_alpha tests main.py
 ```
 
-The tests use fixtures and in-memory databases. They require no wallet or model credits. The local `test/` directory contains older diagnostic scripts and is excluded from the test suite.
+The tests use fixtures and in-memory databases. They require no wallet or model credits.
