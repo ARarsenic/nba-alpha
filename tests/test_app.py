@@ -197,7 +197,7 @@ class LedgerTests(unittest.TestCase):
 class BoundaryTests(unittest.TestCase):
     @patch.dict(
         os.environ,
-        {"MODEL_NAME": "fixture", "DASHSCOPE_API_KEY": "other-provider"},
+        {"LLM_MODEL": "fixture", "DASHSCOPE_API_KEY": "other-provider"},
         clear=True,
     )
     def test_legacy_key_is_only_for_openrouter(self):

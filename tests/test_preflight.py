@@ -18,7 +18,6 @@ class ClientTests(unittest.TestCase):
         os.environ,
         {
             "LLM_MODEL": "new",
-            "MODEL_NAME": "old",
             "LLM_API_KEY": "secret",
             "LLM_BASE_URL": "https://example.org/v1/",
             "LLM_TIMEOUT": "25",

@@ -38,7 +38,7 @@ Use [.env.example](.env.example) as a reference for your local `.env` file. Keep
 | --- | --- | --- |
 | `LLM_BASE_URL` | API base URL. The client appends `/chat/completions`. | `https://openrouter.ai/api/v1` |
 | `LLM_API_KEY` | Credential for the selected endpoint. | Required for remote endpoints |
-| `LLM_MODEL` | Model identifier. | Falls back to `MODEL_NAME` |
+| `LLM_MODEL` | Model identifier. | Required for model commands |
 | `LLM_TIMEOUT` | Request timeout in seconds. | `60` |
 | `LLM_TEMPERATURE` | Sampling temperature from 0 to 2. | `0.2` |
 | `LLM_MAX_TOKENS` | Maximum output tokens. | Provider default when blank |

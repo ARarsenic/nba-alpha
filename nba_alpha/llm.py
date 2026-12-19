@@ -49,7 +49,7 @@ class LLMConfig:
             legacy = os.getenv("DASHSCOPE_API_KEY", "").strip()
             if not key and legacy.startswith("sk-or-"):
                 key = legacy
-        model = os.getenv("LLM_MODEL") or os.getenv("MODEL_NAME", "")
+        model = os.getenv("LLM_MODEL", "")
         limit = os.getenv("LLM_MAX_TOKENS", "").strip()
         try:
             timeout = float(os.getenv("LLM_TIMEOUT", "60"))

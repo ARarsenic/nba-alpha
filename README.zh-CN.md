@@ -31,7 +31,7 @@ python -m venv .venv
 ## 配置与迁移
 
 - 在项目根目录的 `.env` 配置 [模型参数](.env.example)。`LLM_BASE_URL` 默认指向 OpenRouter 的 `https://openrouter.ai/api/v1`，程序自动追加 `/chat/completions`。自定义远程服务使用 HTTPS，必须单独填写 `LLM_API_KEY`。本机回环地址允许 HTTP 和空密钥。
-- `LLM_MODEL` 指定模型，需支持 JSON 对象输出。`LLM_TIMEOUT` 是请求超时秒数，默认 60。`LLM_TEMPERATURE` 默认为 0.2。`LLM_MAX_TOKENS` 留空时使用服务端默认值。旧的 `MODEL_NAME` 仍可用。仅默认 OpenRouter 地址兼容 `OPENROUTER_API_KEY` 和旧 `DASHSCOPE_API_KEY` 中以 `sk-or-` 开头的密钥。切换服务时请同步更换通用密钥。
+- `LLM_MODEL` 指定模型，需支持 JSON 对象输出。`LLM_TIMEOUT` 是请求超时秒数，默认 60。`LLM_TEMPERATURE` 默认为 0.2。`LLM_MAX_TOKENS` 留空时使用服务端默认值。仅默认 OpenRouter 地址兼容 `OPENROUTER_API_KEY` 和旧 `DASHSCOPE_API_KEY` 中以 `sk-or-` 开头的密钥。切换服务时请同步更换通用密钥。
 - 首次部署先运行 `check`。OpenRouter 的只读检查不会消耗推理额度，若密钥无权查看余额将发出警告。自定义端点只校验本地配置。检查返回 1 表示存在错误，2 表示无合格比赛可验证。随后用 `check --probe` 确认实际推理成功，再运行 `paper` 和 `schedule`。这三种推理操作会向已配置的模型服务发送比赛资料，可能产生费用。免费模型也可能限流。定时任务不会自动切换模型。
 - `CTG_SESSION_ID` 用于可选的 Cleaning the Glass 数据。缺少高级统计时记录警告并省略空表。看到受限提示时检查会话与订阅。
 - 已移除 Clawdbot/OpenClaw 技能入口、钱包解锁、链上授权和真实下单。旧实现保留在 Git 提交 `74dba21`，可用 `git show 74dba21:main.py` 查看。已有的旧定时任务若调用 `main.py` 将只读扫描。
