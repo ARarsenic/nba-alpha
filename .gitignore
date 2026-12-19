@@ -41,3 +41,5 @@ test/
 # Wallet
 keystore.json
 data/keystore.json
+.ruff_cache/
+data/*.db-*

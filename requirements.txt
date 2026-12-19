@@ -1,10 +1,4 @@
-nba_api==1.4.1
-requests==2.31.0
-schedule==1.2.1
-pytz
-openai==1.14.3
-beautifulsoup4==4.14.3
-lxml
-python-dotenv
-web3
-py_clob_client
+requests>=2.32,<3
+beautifulsoup4>=4.12,<5
+python-dotenv>=1,<2
+tzdata>=2024.1
