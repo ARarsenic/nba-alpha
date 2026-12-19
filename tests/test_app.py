@@ -10,9 +10,11 @@ import requests
 from nba_alpha import feeds, pipeline
 from nba_alpha.analyzer import Analyzer
 from nba_alpha.cli import main, next_job
-from nba_alpha.domain import EASTERN, Game, decide
+from nba_alpha.domain import EASTERN, Game, Signal, decide
+from nba_alpha.execution import Dispatcher, PaperExecutor, PaperRisk
 from nba_alpha.ledger import open_ledger
 from nba_alpha.llm import LLMConfig
+from nba_alpha.signals import open_signals
 from nba_alpha.teams import team_code
 
 GAME = Game("123", datetime.fromisoformat("2099-03-06T03:00Z"), "LAL", "DEN")
@@ -137,7 +139,7 @@ class StrategyTests(unittest.TestCase):
     def test_scheduler(self):
         for hour, expected, job in [
             (1, 2, "settle"),
-            (2, 14, "paper"),
+            (2, 14, "run"),
             (15, 2, "settle"),
         ]:
             when, name = next_job(datetime(2026, 12, 19, hour, tzinfo=EASTERN))
@@ -149,14 +151,18 @@ class StrategyTests(unittest.TestCase):
 class LedgerTests(unittest.TestCase):
     def setUp(self):
         self.ledger = self.enterContext(open_ledger(Path(":memory:")))
-        self.pick = decide(GAME, MARKET, MODEL)
+        self.signal = Signal.evaluate(GAME, MARKET, "fixture", MODEL)
+        self.store = self.enterContext(open_signals(Path(":memory:")))
+        self.dispatcher = Dispatcher(
+            self.store, (PaperExecutor(self.ledger, PaperRisk()),)
+        )
 
     def record(self):
-        return self.ledger.record(GAME, MARKET, self.pick, "fixture")
+        return self.ledger.record(self.signal, PaperRisk().size)
 
     def test_duplicate_and_win(self):
         self.assertEqual(self.record(), 5000)
-        self.assertEqual(self.record(), 0)
+        self.assertIsNone(self.record())
         self.assertEqual(self.ledger.summary()["cash"], 95000)
         row = self.ledger.pending()[0]
         self.assertEqual(self.ledger.settle(row, "LAL"), 7500)
@@ -189,7 +195,7 @@ class LedgerTests(unittest.TestCase):
             "choices": [{"message": {"content": json.dumps(MODEL)}}]
         }
         for _ in range(2):
-            self.assertEqual(pipeline.run(http, DAY, self.ledger, analyzer), 0)
+            self.assertEqual(pipeline.run(http, DAY, self.dispatcher, analyzer), 0)
         http.post.assert_called_once()
         self.assertEqual(self.ledger.summary()["pending"], 1)
 
@@ -218,12 +224,14 @@ class BoundaryTests(unittest.TestCase):
         }
         analyzer = Mock()
         with (
-            open_ledger(Path(":memory:")) as ledger,
+            open_signals(Path(":memory:")) as store,
             self.assertLogs("nba_alpha.pipeline", level="WARNING"),
         ):
-            self.assertEqual(pipeline.run(fake_http(ROW), DAY, ledger, analyzer), 1)
+            self.assertEqual(
+                pipeline.run(fake_http(ROW), DAY, Dispatcher(store, ()), analyzer), 1
+            )
             analyzer.predict.assert_not_called()
-            self.assertEqual(ledger.summary()["total"], 0)
+            self.assertEqual(store.report()[0], {})
 
     def test_invalid_price(self):
         for prices in [["NaN", "0.5"], [1.1, -0.1], ["0.5"]]:

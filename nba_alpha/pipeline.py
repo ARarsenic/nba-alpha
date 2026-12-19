@@ -1,11 +1,13 @@
 import logging
+import sqlite3
 from datetime import datetime
 from decimal import InvalidOperation
 
 import requests
 
 from . import feeds
-from .domain import EASTERN, decide
+from .domain import EASTERN, Signal, decide
+from .execution import Dispatcher
 from .intelligence import Intelligence, validate_report
 
 log = logging.getLogger(__name__)
@@ -19,15 +21,28 @@ DATA_ERRORS = (
 )
 
 
-def run(http, day, ledger=None, analyzer=None, cookie="", *, check=False, probe=False):
+def run(
+    http,
+    day,
+    dispatcher: Dispatcher | None = None,
+    analyzer=None,
+    cookie="",
+    *,
+    check=False,
+    probe=False,
+):
     reports = None
     failures = 0
     count = 0
     ready = 0
     attempted = False
+    seen = set()
     for game in feeds.schedule(http, day):
+        if game.game_id in seen:
+            continue
+        seen.add(game.game_id)
         if game.start <= datetime.now(EASTERN) or (
-            ledger and ledger.exists(game.game_id)
+            dispatcher and not dispatcher.needs_analysis(game.game_id)
         ):
             continue
         count += 1
@@ -43,7 +58,7 @@ def run(http, day, ledger=None, analyzer=None, cookie="", *, check=False, probe=
                     f"{t} {market.prices[t]:.1%}" for t in (game.away, game.home)
                 ),
             )
-            if ledger is None and not check:
+            if dispatcher is None and not check:
                 continue
             if reports is None:
                 reports = Intelligence(game.day, cookie)
@@ -58,36 +73,18 @@ def run(http, day, ledger=None, analyzer=None, cookie="", *, check=False, probe=
                     continue
                 attempted = True
             response = analyzer.predict(http, game, market, report)
-            pick = decide(game, market, response)
             if check:
+                decide(game, market, response)
                 log.info(
                     "%s | Model probe succeeded | Action: %s",
                     game.name,
                     response["action"],
                 )
                 continue
-            if not pick or game.start <= datetime.now(EASTERN):
-                log.info(
-                    "%s | Skipped | Model note: %s",
-                    game.name,
-                    response.get("reason", ""),
-                )
-                continue
-            stake = ledger.record(game, market, pick, analyzer.model)
-            if stake:
-                log.info(
-                    "Paper buy | %s %.2f @ %s | Model probability %.1f%% | %s",
-                    pick.team,
-                    stake / 100,
-                    pick.price,
-                    pick.probability * 100,
-                    pick.reason,
-                )
-            else:
-                log.info(
-                    "%s | Position already recorded or insufficient cash", game.name
-                )
-        except DATA_ERRORS as exc:
+            signal = Signal.evaluate(game, market, analyzer.model, response)
+            if not dispatcher.dispatch(signal):
+                failures += 1
+        except (*DATA_ERRORS, sqlite3.Error) as exc:
             log.error("%s | Data or analysis error: %s", game.name, exc)
             failures += 1
     if check:

@@ -1,6 +1,8 @@
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 EASTERN = ZoneInfo("America/New_York")
@@ -69,3 +71,39 @@ def decide(game: Game, market: Market, response: dict) -> Pick | None:
     if probs[team] - price < Decimal("0.05"):
         return None
     return Pick(team, probs[team], price, reason)
+
+
+@dataclass(frozen=True)
+class Signal:
+    signal_id: str
+    game: Game
+    condition: str
+    home_price: Decimal
+    away_price: Decimal
+    model: str
+    response_json: str
+    pick: Pick | None
+    decision: str
+
+    @classmethod
+    def evaluate(cls, game: Game, market: Market, model: str, response: dict):
+        pick = decide(game, market, response)
+        if response["risk"] == "FAIL":
+            decision = "RISK_FAIL"
+        elif response["action"] == "SKIP":
+            decision = "MODEL_SKIP"
+        elif not pick:
+            decision = "BELOW_EDGE"
+        else:
+            decision = "BUY"
+        return cls(
+            uuid4().hex,
+            game,
+            market.condition,
+            market.prices[game.home],
+            market.prices[game.away],
+            model,
+            json.dumps(response, allow_nan=False, ensure_ascii=False),
+            pick,
+            decision,
+        )

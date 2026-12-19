@@ -3,11 +3,11 @@ from contextlib import closing, contextmanager
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
-from .domain import Game, Market, Pick
+from .domain import Signal
 
 
 @contextmanager
-def open_ledger(path: Path):
+def open_ledger(path: Path, initial_cash: int = 100000):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=10)) as db:
         db.row_factory = sqlite3.Row
@@ -17,8 +17,26 @@ def open_ledger(path: Path):
             price TEXT NOT NULL, probability TEXT NOT NULL,
             stake INTEGER NOT NULL CHECK(stake>0), model TEXT NOT NULL, reason TEXT NOT NULL,
             created TEXT DEFAULT CURRENT_TIMESTAMP,
-            pnl INTEGER, settled TEXT
+            pnl INTEGER, settled TEXT, signal_id TEXT
         )""")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(positions)")
+            }
+            if "signal_id" not in columns:
+                db.execute("ALTER TABLE positions ADD COLUMN signal_id TEXT")
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS position_signal ON positions(signal_id)"
+            )
+            db.execute("""CREATE TABLE IF NOT EXISTS account(
+                id INTEGER PRIMARY KEY CHECK(id=1), initial_cash INTEGER NOT NULL CHECK(initial_cash>0))""")
+            # Existing positions were funded under the original 1,000-unit balance.
+            db.execute(
+                """INSERT OR IGNORE INTO account VALUES
+                (1,CASE WHEN EXISTS(SELECT 1 FROM positions) THEN 100000 ELSE ? END)""",
+                (initial_cash,),
+            )
         yield Ledger(db)
 
 
@@ -33,7 +51,19 @@ class Ledger:
                  COALESCE(SUM(pnl),0) AS pnl,
                  COALESCE(SUM(CASE WHEN pnl IS NULL THEN stake ELSE 0 END),0) AS reserved
                  FROM positions""").fetchone()
-        return {**row, "cash": 100000 + row["pnl"] - row["reserved"]}
+        initial = self.db.execute(
+            "SELECT initial_cash FROM account WHERE id=1"
+        ).fetchone()[0]
+        return {
+            **row,
+            "initial": initial,
+            "cash": initial + row["pnl"] - row["reserved"],
+        }
+
+    def performance(self):
+        return self.db.execute("""SELECT COUNT(*) AS settled, COUNT(CASE WHEN pnl>0 THEN 1 END) AS wins,
+            COALESCE(SUM(stake),0) AS volume, COALESCE(SUM(pnl),0) AS pnl
+            FROM positions WHERE pnl IS NOT NULL""").fetchone()
 
     def exists(self, game_id):
         return (
@@ -43,31 +73,41 @@ class Ledger:
             is not None
         )
 
-    def record(self, game: Game, market: Market, pick: Pick, model: str):
+    def record(self, signal: Signal, size):
+        """Size inside the write transaction to avoid spending the same cash twice."""
+        game, pick = signal.game, signal.pick
+        if not pick:
+            raise ValueError("Only buy signals can open positions")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            stake = min(5000, self.summary()["cash"] // 10)
-            if stake < 200:
+            if self.exists(game.game_id):
+                return None
+            cash = self.summary()["cash"]
+            stake = size(cash)
+            if not 0 <= stake <= cash:
+                raise ValueError("Stake exceeds available cash")
+            if not stake:
                 return 0
             opponent = game.away if pick.team == game.home else game.home
             result = self.db.execute(
                 """INSERT INTO positions
-                (game_id,day,condition,team,opponent,price,probability,stake,model,reason)
-                VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                (signal_id,game_id,day,condition,team,opponent,price,probability,stake,model,reason)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
                 (
+                    signal.signal_id,
                     game.game_id,
                     game.day,
-                    market.condition,
+                    signal.condition,
                     pick.team,
                     opponent,
                     str(pick.price),
                     str(pick.probability),
                     stake,
-                    model,
+                    signal.model,
                     pick.reason,
                 ),
             )
-            return stake if result.rowcount else 0
+            return stake if result.rowcount else None
 
     def pending(self):
         return self.db.execute("SELECT * FROM positions WHERE pnl IS NULL").fetchall()
