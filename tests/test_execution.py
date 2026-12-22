@@ -11,11 +11,16 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from nba_alpha import pipeline
-from nba_alpha.cli import main, signal_path
-from nba_alpha.domain import Signal
-from nba_alpha.execution import Dispatcher, ExecutionConfig, PaperExecutor, PaperRisk
-from nba_alpha.ledger import open_ledger
-from nba_alpha.signals import open_signals
+from nba_alpha.cli import main
+from nba_alpha.config import ExecutionConfig
+from nba_alpha.execution.dispatcher import Dispatcher
+from nba_alpha.execution.paper import PaperExecutor
+from nba_alpha.risk.manager import PaperRisk
+from nba_alpha.storage.database import signal_path
+from nba_alpha.storage.positions import open_ledger
+from nba_alpha.storage.predictions import open_predictions
+from nba_alpha.storage.signals import open_signals
+from nba_alpha.strategy.engine import evaluate_signal
 from tests.test_app import DAY, GAME, MARKET, MODEL, ROW, fake_http
 
 REPORT = {
@@ -29,9 +34,9 @@ class ExecutionTests(unittest.TestCase):
         self.store = self.enterContext(open_signals(Path(":memory:")))
         self.ledger = self.enterContext(open_ledger(Path(":memory:")))
         self.paper = PaperExecutor(self.ledger, PaperRisk())
-        self.signal = Signal.evaluate(GAME, MARKET, "fixture", MODEL)
+        self.signal = evaluate_signal(GAME, MARKET, "fixture", MODEL)
 
-    @patch("nba_alpha.pipeline.feeds.schedule", return_value=[GAME, GAME])
+    @patch("nba_alpha.pipeline.espn.schedule", return_value=[GAME, GAME])
     @patch("nba_alpha.pipeline.Intelligence")
     def test_shared_prediction_and_failure_isolation(self, reports, schedule):
         reports.return_value.for_game.return_value = REPORT
@@ -39,11 +44,22 @@ class ExecutionTests(unittest.TestCase):
         broken.name = "broken"
         broken.has_position.return_value = False
         broken.execute.side_effect = RuntimeError("test error")
-        analyzer = Mock(model="fixture")
+        from nba_alpha.prediction.llm import LLMConfig
+
+        analyzer = Mock(model="fixture", config=LLMConfig("fixture", "test"))
         analyzer.predict.return_value = MODEL
         dispatcher = Dispatcher(self.store, (broken, self.paper))
         with self.assertLogs("nba_alpha.execution", level="ERROR"):
-            self.assertEqual(pipeline.run(fake_http(ROW), DAY, dispatcher, analyzer), 1)
+            self.assertEqual(
+                pipeline.run(
+                    fake_http(ROW),
+                    DAY,
+                    dispatcher,
+                    analyzer,
+                    predictions=self.enterContext(open_predictions(Path(":memory:"))),
+                ),
+                1,
+            )
         analyzer.predict.assert_called_once()
         signal = broken.execute.call_args.args[0]
         self.assertEqual(self.ledger.pending()[0]["signal_id"], signal.signal_id)
@@ -53,19 +69,22 @@ class ExecutionTests(unittest.TestCase):
 
     def test_skipped_signals_saved_without_execution(self):
         dispatcher = Dispatcher(self.store, (self.paper,))
-        for change in [{"risk": "FAIL"}, {"action": "SKIP"}, {"team": "DEN"}]:
+        for change in [
+            {"data_quality": "LOW"},
+            {"home_probability": 0.6, "away_probability": 0.4},
+        ]:
             dispatcher.dispatch(
-                Signal.evaluate(GAME, MARKET, "fixture", MODEL | change)
+                evaluate_signal(GAME, MARKET, "fixture", MODEL | change)
             )
         self.assertEqual(
             self.store.report(),
-            ({"RISK_FAIL": 1, "MODEL_SKIP": 1, "BELOW_EDGE": 1}, []),
+            ({"LOW_DATA_QUALITY": 1, "BELOW_EDGE": 1}, []),
         )
         self.assertFalse(self.ledger.pending())
         saved = self.store.db.execute(
-            "SELECT response_json FROM signals WHERE decision='MODEL_SKIP'"
+            "SELECT response_json FROM signals WHERE decision='LOW_DATA_QUALITY'"
         ).fetchone()
-        self.assertEqual(json.loads(saved[0])["action"], "SKIP")
+        self.assertEqual(json.loads(saved[0])["data_quality"], "LOW")
 
     def test_risk_and_expiry(self):
         self.assertEqual(PaperRisk(Decimal("0.25"), 400, 200).size(1001), 250)
@@ -124,19 +143,20 @@ class CommandTests(unittest.TestCase):
                     "LLM_MODEL": "fixture",
                     "LLM_API_KEY": "test",
                     "PAPER_INITIAL_BALANCE": "120.50",
+                    "REALISTIC_ENABLED": "false",
                 },
                 clear=True,
             )
         )
         self.enterContext(
-            patch("nba_alpha.pipeline.feeds.schedule", return_value=[GAME])
+            patch("nba_alpha.pipeline.espn.schedule", return_value=[GAME])
         )
-        self.enterContext(patch("nba_alpha.pipeline.feeds.quote", return_value=MARKET))
+        self.enterContext(patch("nba_alpha.pipeline.gamma.quote", return_value=MARKET))
         self.enterContext(
             patch("nba_alpha.pipeline.Intelligence")
         ).return_value.for_game.return_value = REPORT
         self.predict = self.enterContext(
-            patch("nba_alpha.analyzer.Analyzer.predict", return_value=MODEL)
+            patch("nba_alpha.prediction.analyzer.Analyzer.predict", return_value=MODEL)
         )
 
     def command(self, name):
@@ -157,6 +177,40 @@ class CommandTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assertFalse(signal_path(self.path).exists())
 
+    @patch("nba_alpha.cli.PolymarketBooks.snapshot")
+    def test_dual_accounts_and_paired_costs(self, snapshot):
+        from nba_alpha.domain.market import Book, Level
+
+        os.environ["REALISTIC_ENABLED"] = "true"
+        self.predict.return_value = MODEL | {
+            "away_probability": 0.6,
+            "home_probability": 0.4,
+        }
+        snapshot.return_value = Book(
+            MARKET.condition,
+            "asset",
+            "LAL",
+            datetime.now(UTC),
+            Decimal(".01"),
+            Decimal(5),
+            Decimal(".05"),
+            (Level(Decimal(".40"), Decimal(5000)),),
+            (Level(Decimal(".41"), Decimal(5000)),),
+        )
+        self.assertEqual(self.command("run"), 0)
+        self.assertEqual(self.command("run"), 0)
+        snapshot.assert_called_once()
+        self.predict.assert_called_once()
+        with patch("nba_alpha.pipeline.gamma.winner", return_value="LAL"):
+            self.assertEqual(self.command("settle"), 0)
+        with self.assertLogs("nba_alpha.reporting", level="INFO") as output:
+            self.assertEqual(self.command("report"), 0)
+        text = " ".join(output.output)
+        self.assertIn("Matched signals: 1", text)
+        self.assertIn("Price difference +0.285400", text)
+        self.assertIn("Taker fees 0.34519", text)
+        self.assertIn("Extra cost +0.630590", text)
+
     def test_run_settle_report(self):
         self.assertEqual(self.command("run"), 0)
         os.environ["PAPER_INITIAL_BALANCE"] = "5000"
@@ -164,8 +218,8 @@ class CommandTests(unittest.TestCase):
         self.predict.assert_called_once()
         with open_ledger(self.path) as ledger:
             self.assertEqual(ledger.summary()["cash"], 10845)
-        with patch("nba_alpha.pipeline.feeds.winner", return_value="LAL"):
+        with patch("nba_alpha.pipeline.gamma.winner", return_value="LAL"):
             self.assertEqual(self.command("settle"), 0)
-        with self.assertLogs("nba_alpha.cli", level="INFO") as output:
+        with self.assertLogs("nba_alpha.reporting", level="INFO") as output:
             self.assertEqual(self.command("report"), 0)
         self.assertIn("ROI: 150.04%", " ".join(output.output))

@@ -91,3 +91,10 @@ def team_code(label: str) -> str:
         ):
             return abbr
     raise ValueError(f"Unknown team: {label}")
+
+
+def optional_code(name):
+    try:
+        return team_code(name)
+    except ValueError:
+        return name

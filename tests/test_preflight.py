@@ -3,13 +3,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from nba_alpha import pipeline
-from nba_alpha.intelligence import (
-    _fetch_cbs_injuries,
-    _fetch_fantasydata_lineups,
-    _fetch_game_preview_stats,
-)
-from nba_alpha.llm import LLMConfig, complete_json
-from nba_alpha.preflight import check_provider
+from nba_alpha.prediction.llm import LLMConfig, complete_json
+from nba_alpha.prediction.preflight import check_provider
+from nba_alpha.providers.cbs import fetch_injuries
+from nba_alpha.providers.cleaning_the_glass import fetch_preview_stats
+from nba_alpha.providers.fantasydata import fetch_lineups
 from tests.test_app import DAY, GAME, MODEL, ROW, fake_http
 
 
@@ -105,22 +103,22 @@ class ClientTests(unittest.TestCase):
                 {"total_credits": credits, "total_usage": 0},
             ]
             http.get.return_value.json.side_effect = [{"data": d} for d in data]
-            with self.assertLogs("nba_alpha.preflight", level="INFO"):
+            with self.assertLogs("nba_alpha.prediction.preflight", level="INFO"):
                 self.assertEqual(check_provider(http, LLMConfig("x", "test")), ok)
             http.post.assert_not_called()
 
 
 class IntelligenceTests(unittest.TestCase):
-    @patch("nba_alpha.intelligence.requests.get")
+    @patch("nba_alpha.providers.cbs.requests.get")
     def test_injury_schema(self, get):
         get.return_value.text = """<div class="TableBaseWrapper"><span class="TeamName">Denver</span>
         <table class="TableBase-table"><thead><tr><th>Player</th><th>Status</th><th>Injury</th></tr></thead>
         <tbody><tr><td>Example</td><td>Out</td><td>Knee</td></tr></tbody></table></div>"""
-        self.assertEqual(_fetch_cbs_injuries()["DEN"][0]["status"], "Out")
+        self.assertEqual(fetch_injuries()["DEN"][0]["status"], "Out")
         get.return_value.text = get.return_value.text.replace("Status", "New schema")
-        self.assertEqual(_fetch_cbs_injuries(), {})
+        self.assertEqual(fetch_injuries(), {})
 
-    @patch("nba_alpha.intelligence.requests.get")
+    @patch("nba_alpha.providers.fantasydata.requests.get")
     def test_projected_lineups(self, get):
         players = "".join(
             f'<div class="text-nowrap"><a>P{i}</a></div>' for i in range(5)
@@ -128,18 +126,18 @@ class IntelligenceTests(unittest.TestCase):
         get.return_value.text = f"""<div class="game"><div class="header">Lakers @ Nuggets 7:00 PM</div>
         <div class="lineup"><div class="away">{players}</div><div class="home">{players.replace("P1", "P0")}</div></div></div>"""
         self.assertEqual(
-            _fetch_fantasydata_lineups(GAME.day),
+            fetch_lineups(GAME.day),
             {"LAL": ["P0", "P1", "P2", "P3", "P4"]},
         )
 
-    @patch("nba_alpha.intelligence.requests.get")
+    @patch("nba_alpha.providers.cleaning_the_glass.requests.get")
     def test_restricted_preview(self, get):
         get.return_value.is_redirect = False
         get.return_value.text = """<div class="content_section"><h2>Overview + Four Factors</h2>
             <table class="stat_table"><tbody><tr><td>LAL offense</td><td>42</td></tr></tbody></table>
             </div>Subscribers&nbsp;only"""
-        with self.assertLogs("nba_alpha.intelligence", level="WARNING"):
-            stats = _fetch_game_preview_stats(
+        with self.assertLogs("nba_alpha.providers.cleaning_the_glass", level="WARNING"):
+            stats = fetch_preview_stats(
                 "https://www.cleaningtheglass.com/stats/game_preview", "fixture"
             )
         self.assertEqual(list(stats), ["four_factors"])
@@ -149,17 +147,17 @@ class IntelligenceTests(unittest.TestCase):
         self.assertEqual(get.call_args.kwargs["cookies"], {"sessionid": "fixture"})
         self.assertFalse(get.call_args.kwargs["allow_redirects"])
 
-    @patch("nba_alpha.intelligence.requests.get")
+    @patch("nba_alpha.providers.cleaning_the_glass.requests.get")
     def test_ctg_rejects_untrusted_preview_origin(self, get):
-        with self.assertLogs("nba_alpha.intelligence", level="ERROR"):
+        with self.assertLogs("nba_alpha.providers.cleaning_the_glass", level="ERROR"):
             for url in (
                 "http://cleaningtheglass.com/",
                 "https://cleaningtheglass.com.example.org/",
             ):
-                self.assertEqual(_fetch_game_preview_stats(url, "fixture"), {})
+                self.assertEqual(fetch_preview_stats(url, "fixture"), {})
         get.assert_not_called()
 
-    @patch("nba_alpha.pipeline.feeds.schedule", return_value=[GAME, GAME])
+    @patch("nba_alpha.pipeline.espn.schedule", return_value=[GAME, GAME])
     @patch("nba_alpha.pipeline.Intelligence")
     def test_probe_at_most_once(self, reports, schedule):
         reports.return_value.for_game.return_value = {

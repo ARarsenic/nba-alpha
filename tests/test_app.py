@@ -7,15 +7,22 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from nba_alpha import feeds, pipeline
-from nba_alpha.analyzer import Analyzer
-from nba_alpha.cli import main, next_job
-from nba_alpha.domain import EASTERN, Game, Signal, decide
-from nba_alpha.execution import Dispatcher, PaperExecutor, PaperRisk
-from nba_alpha.ledger import open_ledger
-from nba_alpha.llm import LLMConfig
-from nba_alpha.signals import open_signals
-from nba_alpha.teams import team_code
+from nba_alpha import pipeline
+from nba_alpha.cli import main
+from nba_alpha.domain.game import EASTERN, Game
+from nba_alpha.execution.dispatcher import Dispatcher
+from nba_alpha.execution.paper import PaperExecutor
+from nba_alpha.prediction.analyzer import Analyzer
+from nba_alpha.prediction.llm import LLMConfig
+from nba_alpha.providers import espn
+from nba_alpha.providers.polymarket import gamma
+from nba_alpha.providers.teams import team_code
+from nba_alpha.risk.manager import PaperRisk
+from nba_alpha.scheduler import next_job
+from nba_alpha.storage.positions import open_ledger
+from nba_alpha.storage.predictions import open_predictions
+from nba_alpha.storage.signals import open_signals
+from nba_alpha.strategy.engine import decide, evaluate_signal
 
 GAME = Game("123", datetime.fromisoformat("2099-03-06T03:00Z"), "LAL", "DEN")
 ROW = {
@@ -28,14 +35,15 @@ ROW = {
     "outcomes": '["Nuggets","Lakers"]',
     "outcomePrices": '["0.6","0.4"]',
 }
-MARKET = feeds.parse_market(ROW)
+MARKET = gamma.parse_market(ROW)
 MODEL = {
-    "risk": "PASS",
-    "action": "BUY",
-    "team": "LAL",
+    "data_quality": "HIGH",
+    "confidence": "MEDIUM",
+    "uncertainty_factors": [],
+    "key_factors": ["test"],
     "away_probability": 0.45,
     "home_probability": 0.55,
-    "reason": "test",
+    "reasoning": "test",
 }
 DAY = date.fromisoformat(GAME.day)
 
@@ -50,7 +58,7 @@ class FeedTests(unittest.TestCase):
     def test_date_and_team_order(self):
         self.assertEqual(GAME.slug, "nba-lal-den-2099-03-05")
         self.assertEqual(
-            feeds.quote(fake_http(ROW), GAME).prices["LAL"], Decimal("0.4")
+            gamma.quote(fake_http(ROW), GAME).prices["LAL"], Decimal("0.4")
         )
         self.assertEqual(team_code("Golden St."), "GSW")
         self.assertEqual(team_code("Los Angeles Clippers"), "LAC")
@@ -74,7 +82,7 @@ class FeedTests(unittest.TestCase):
         http.get.return_value.json.return_value = {
             "events": [event, dict(event, status={"type": {"name": "STATUS_FINAL"}})]
         }
-        self.assertEqual(list(feeds.schedule(http, DAY)), [GAME])
+        self.assertEqual(list(espn.schedule(http, DAY)), [GAME])
 
     def test_reject_other_markets(self):
         for change in [
@@ -84,7 +92,7 @@ class FeedTests(unittest.TestCase):
             {"acceptingOrders": False},
             {"outcomes": ["Heat", "Lakers"]},
         ]:
-            self.assertIsNone(feeds.quote(fake_http(ROW | change), GAME))
+            self.assertIsNone(gamma.quote(fake_http(ROW | change), GAME))
 
     def test_unresolved(self):
         for change in [
@@ -94,11 +102,11 @@ class FeedTests(unittest.TestCase):
             {"outcomes": ["Heat", "Lakers"]},
         ]:
             row = ROW | {"closed": True, "outcomePrices": [1, 0]} | change
-            self.assertIsNone(feeds.winner(fake_http(row), "abc", "LAL", "DEN"))
+            self.assertIsNone(gamma.winner(fake_http(row), "abc", "LAL", "DEN"))
 
     def test_closed_filter(self):
         http = fake_http(ROW | {"closed": True, "outcomePrices": [1, 0]})
-        self.assertEqual(feeds.winner(http, "abc", "LAL", "DEN"), "DEN")
+        self.assertEqual(gamma.winner(http, "abc", "LAL", "DEN"), "DEN")
         self.assertEqual(
             http.get.call_args.kwargs["params"],
             {"condition_ids": "abc", "closed": "true"},
@@ -109,9 +117,7 @@ class StrategyTests(unittest.TestCase):
     def test_exact_threshold_for_second_outcome(self):
         self.assertEqual(decide(GAME, MARKET, MODEL).probability, Decimal("0.45"))
         for change in [
-            {"risk": "FAIL"},
-            {"action": "SKIP"},
-            {"team": "DEN"},
+            {"data_quality": "LOW"},
             {"home_probability": 0.551, "away_probability": 0.449},
         ]:
             self.assertIsNone(decide(GAME, MARKET, MODEL | change))
@@ -151,7 +157,7 @@ class StrategyTests(unittest.TestCase):
 class LedgerTests(unittest.TestCase):
     def setUp(self):
         self.ledger = self.enterContext(open_ledger(Path(":memory:")))
-        self.signal = Signal.evaluate(GAME, MARKET, "fixture", MODEL)
+        self.signal = evaluate_signal(GAME, MARKET, "fixture", MODEL)
         self.store = self.enterContext(open_signals(Path(":memory:")))
         self.dispatcher = Dispatcher(
             self.store, (PaperExecutor(self.ledger, PaperRisk()),)
@@ -181,7 +187,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.summary()["pnl"], -5000)
         self.assertEqual(self.ledger.pending(), [])
 
-    @patch("nba_alpha.pipeline.feeds.schedule", return_value=[GAME])
+    @patch("nba_alpha.pipeline.espn.schedule", return_value=[GAME])
     @patch("nba_alpha.pipeline.Intelligence")
     def test_paper_rerun(self, reports, schedule):
         reports.return_value.for_game.return_value = {
@@ -195,7 +201,16 @@ class LedgerTests(unittest.TestCase):
             "choices": [{"message": {"content": json.dumps(MODEL)}}]
         }
         for _ in range(2):
-            self.assertEqual(pipeline.run(http, DAY, self.dispatcher, analyzer), 0)
+            self.assertEqual(
+                pipeline.run(
+                    http,
+                    DAY,
+                    self.dispatcher,
+                    analyzer,
+                    predictions=self.enterContext(open_predictions(Path(":memory:"))),
+                ),
+                0,
+            )
         http.post.assert_called_once()
         self.assertEqual(self.ledger.summary()["pending"], 1)
 
@@ -215,7 +230,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(datetime.fromtimestamp(when.timestamp(), EASTERN).hour, 3)
         self.assertEqual(when.timestamp() - now.timestamp(), 600)
 
-    @patch("nba_alpha.pipeline.feeds.schedule", return_value=[GAME])
+    @patch("nba_alpha.pipeline.espn.schedule", return_value=[GAME])
     @patch("nba_alpha.pipeline.Intelligence")
     def test_missing_evidence(self, reports, schedule):
         reports.return_value.for_game.return_value = {
@@ -236,7 +251,7 @@ class BoundaryTests(unittest.TestCase):
     def test_invalid_price(self):
         for prices in [["NaN", "0.5"], [1.1, -0.1], ["0.5"]]:
             with self.assertRaises(ValueError):
-                feeds.parse_market(ROW | {"outcomePrices": prices})
+                gamma.parse_market(ROW | {"outcomePrices": prices})
 
     def test_no_fuzzy_team_match(self):
         for label in ["LA", "Los Angeles", "Boston Lakers"]:

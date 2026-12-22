@@ -1,16 +1,15 @@
-import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
-from .domain import Signal
+from ..domain.signal import Signal
+from .database import connect
 
 
 @contextmanager
 def open_ledger(path: Path, initial_cash: int = 100000):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path, timeout=10)) as db:
-        db.row_factory = sqlite3.Row
+    with connect(path) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS positions(
             game_id TEXT PRIMARY KEY, day TEXT NOT NULL, condition TEXT UNIQUE NOT NULL,
             team TEXT NOT NULL, opponent TEXT NOT NULL,
@@ -43,6 +42,9 @@ def open_ledger(path: Path, initial_cash: int = 100000):
 class Ledger:
     """Cash, stake and P&L are integer cents. NULL pnl means open."""
 
+    scale = 100
+    name = "paper"
+
     def __init__(self, db):
         self.db = db
 
@@ -51,9 +53,15 @@ class Ledger:
                  COALESCE(SUM(pnl),0) AS pnl,
                  COALESCE(SUM(CASE WHEN pnl IS NULL THEN stake ELSE 0 END),0) AS reserved
                  FROM positions""").fetchone()
-        initial = self.db.execute(
-            "SELECT initial_cash FROM account WHERE id=1"
-        ).fetchone()[0]
+        # A read-only report may precede the first migration of an existing ledger.
+        has_account = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account'"
+        ).fetchone()
+        initial = (
+            self.db.execute("SELECT initial_cash FROM account WHERE id=1").fetchone()[0]
+            if has_account
+            else 100000
+        )
         return {
             **row,
             "initial": initial,
@@ -83,6 +91,8 @@ class Ledger:
             if self.exists(game.game_id):
                 return None
             cash = self.summary()["cash"]
+            if signal.expired(datetime.now(UTC)):
+                raise TimeoutError("Signal expired while waiting for the ledger")
             stake = size(cash)
             if not 0 <= stake <= cash:
                 raise ValueError("Stake exceeds available cash")
@@ -130,3 +140,15 @@ class Ledger:
                 (pnl, row["game_id"]),
             )
             return pnl if result.rowcount else None
+
+    def filled_ids(self):
+        if "signal_id" not in {
+            r["name"] for r in self.db.execute("PRAGMA table_info(positions)")
+        }:
+            return set()
+        return {
+            row[0]
+            for row in self.db.execute(
+                "SELECT signal_id FROM positions WHERE signal_id IS NOT NULL"
+            )
+        }

@@ -1,138 +1,161 @@
 import argparse
 import logging
 import os
-import sqlite3
-import time
 from contextlib import ExitStack
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
 
-from .analyzer import Analyzer
-from .domain import EASTERN
-from .execution import Dispatcher, ExecutionConfig, PaperExecutor
-from .ledger import open_ledger
-from .pipeline import DATA_ERRORS, run, settle
-from .preflight import check_provider
-from .signals import open_signals
+from .config import DB, ROOT, ExecutionConfig
+from .domain.game import EASTERN
+from .execution.dispatcher import Dispatcher
+from .execution.paper import PaperExecutor
+from .execution.realistic_paper import RealisticExecutor
+from .pipeline import COMMAND_ERRORS, DATA_ERRORS, run, settle, settle_predictions
+from .prediction.analyzer import Analyzer
+from .prediction.preflight import check_provider
+from .providers import espn
+from .providers.polymarket import gamma
+from .providers.polymarket.clob import PolymarketBooks
+from .reporting.forecasts import show_forecasts
+from .reporting.performance import report_accounts, show_account
+from .scheduler import schedule
+from .storage.database import prediction_path, read_store, realistic_path, signal_path
+from .storage.orders import BookAccount, open_realistic
+from .storage.positions import Ledger, open_ledger
+from .storage.predictions import PredictionStore, open_predictions
+from .storage.signals import SignalStore, open_signals
+from .strategy.costs import taker_fee
 
-ROOT = Path(__file__).resolve().parents[1]
-DB = ROOT / "data" / "simulation.db"
 log = logging.getLogger(__name__)
 
 
-def signal_path(path: Path):
-    if str(path) == ":memory:":
-        return path
-    if path.resolve() == DB.resolve():
-        return DB.with_name("signals.db")
-    return path.with_name(path.name + ".signals.db")
+def inspect_books(http, day):
+    """Verify fee and depth inputs without a model call or ledger writes."""
+    from decimal import Decimal
 
+    from polymarket import PolymarketError, PublicClient
 
-def show_account(ledger):
-    stats = ledger.summary()
-    log.info(
-        "Paper account | Cash %.2f | Reserved %.2f | Realized P&L %+.2f | Pending %d/%d",
-        stats["cash"] / 100,
-        stats["reserved"] / 100,
-        stats["pnl"] / 100,
-        stats["pending"],
-        stats["total"],
-    )
-
-
-def show_report(store, ledger):
-    decisions, executions = store.report()
-    log.info("Signals: %d | Decisions: %s", sum(decisions.values()), decisions)
-    for item in executions:
-        log.info("%s | %s: %d", item["executor"], item["outcome"], item["count"])
-    if ledger is not None:
-        stats = ledger.performance()
-        roi = f"{stats['pnl'] / stats['volume']:.2%}" if stats["volume"] else "n/a"
-        log.info(
-            "Paper | Settled: %d | Wins: %d | Settled stakes: %.2f | ROI: %s",
-            stats["settled"],
-            stats["wins"],
-            stats["volume"] / 100,
-            roi,
-        )
+    failures = 0
+    count = 0
+    with PublicClient() as client:
+        source = PolymarketBooks(client)
+        for game in espn.schedule(http, day):
+            if game.start <= datetime.now(EASTERN):
+                continue
+            market = gamma.quote(http, game)
+            if not market:
+                continue
+            for team in (game.away, game.home):
+                try:
+                    book = source.snapshot(game, market.condition, team)
+                    if not book.asks or not book.bids:
+                        raise ValueError("Empty order book")
+                    ask = book.asks[0]
+                    bid = book.bids[0]
+                    log.info(
+                        "%s | Bid %s x %s | Ask %s x %s | Taker rate %s | Fee at ask for 100 shares %s | Book %s",
+                        team,
+                        bid.price,
+                        bid.size,
+                        ask.price,
+                        ask.size,
+                        book.rate,
+                        taker_fee(Decimal(100), ask.price, book.rate),
+                        book.timestamp.isoformat(),
+                    )
+                    count += 1
+                except (*DATA_ERRORS, PolymarketError) as exc:
+                    failures += 1
+                    log.error("%s | Book unavailable: %s", team, exc)
+    log.info("Books: %d | Errors: %d", count, failures)
+    return 1 if failures else (0 if count else 2)
 
 
 def execute(command, path, config, analyzer=None):
-    if command != "scan" and path.resolve() == DB.with_name("signals.db").resolve():
-        raise ValueError("The shared signals database cannot be used as a paper ledger")
+    if command != "scan" and path.resolve() in {
+        DB.with_name(f).resolve()
+        for f in ("signals.db", "realistic.db", "predictions.db")
+    }:
+        raise ValueError("Choose a separate paper ledger path")
+    forecasts = prediction_path(path)
+    evaluating = command in ("run", "reprice")
+    if command == "reprice" and not forecasts.exists():
+        log.warning("No prediction database. Run analysis first.")
+        return 2
     with ExitStack() as stack:
+        if command in ("status", "report"):
+            accounts = {}
+            if config.paper:
+                accounts[Ledger.name] = stack.enter_context(read_store(path, Ledger))
+            if config.realistic:
+                accounts[BookAccount.name] = stack.enter_context(
+                    read_store(realistic_path(path), BookAccount)
+                )
+            store = (
+                stack.enter_context(read_store(signal_path(path), SignalStore))
+                if command == "report"
+                else None
+            )
+            if command == "report":
+                history = stack.enter_context(read_store(forecasts, PredictionStore))
+                if history:
+                    show_forecasts(history)
+            return report_accounts(accounts, store, detailed=command == "report")
         http = stack.enter_context(requests.Session())
         day = datetime.now(EASTERN).date()
         if command == "scan":
             return run(http, day)
-        if command == "settle" and not config.paper:
-            log.info("Paper execution disabled. Nothing to settle.")
-            return 0
-        ledger = None
-        if config.paper and (
-            command == "run" or path.exists() or str(path) == ":memory:"
+        ledgers = []
+        executors = []
+        for enabled, target, opener in (
+            (config.paper, path, open_ledger),
+            (config.realistic, realistic_path(path), open_realistic),
         ):
-            ledger = stack.enter_context(open_ledger(path, config.initial_cash))
-        if command in ("run", "report"):
-            store = stack.enter_context(open_signals(signal_path(path)))
+            if not enabled or (
+                not evaluating and not target.exists() and str(target) != ":memory:"
+            ):
+                continue
+            ledger = stack.enter_context(opener(target, config.initial_cash))
+            ledgers.append(ledger)
+            if evaluating:
+                if opener is open_ledger:
+                    executors.append(PaperExecutor(ledger, config.risk))
+                else:
+                    from polymarket import PublicClient
+
+                    source = PolymarketBooks(stack.enter_context(PublicClient()))
+                    executors.append(
+                        RealisticExecutor(ledger, source, config.risk, config.limits)
+                    )
         result = 0
-        if command == "run":
-            executors = (PaperExecutor(ledger, config.risk),) if ledger else ()
-            log.info("Execution: %s", "paper" if ledger else "analysis only")
+        if evaluating:
+            store = stack.enter_context(open_signals(signal_path(path)))
+            predictions = stack.enter_context(open_predictions(forecasts))
+            log.info(
+                "Execution: %s", ", ".join(e.name for e in executors) or "analysis only"
+            )
             result = run(
                 http,
                 day,
-                Dispatcher(store, executors),
-                analyzer,
+                Dispatcher(store, tuple(executors)),
+                analyzer if command == "run" else None,
                 os.getenv("CTG_SESSION_ID", ""),
+                predictions=predictions,
+                ttl_minutes=config.forecast.ttl_minutes,
             )
-        elif command == "report":
-            show_report(store, ledger)
-        elif command == "settle" and ledger:
-            result = settle(http, ledger)
-        if ledger:
+        if command == "settle" and forecasts.exists():
+            predictions = stack.enter_context(open_predictions(forecasts))
+            result |= settle_predictions(http, predictions)
+        for ledger in ledgers:
+            if command == "settle":
+                result |= settle(http, ledger)
             show_account(ledger)
-        elif command in ("status", "settle", "report"):
-            log.info(
-                "No paper ledger found."
-                if config.paper
-                else "Paper execution disabled."
-            )
+        if not ledgers and not evaluating:
+            log.info("No enabled paper accounts found.")
         return result
-
-
-def next_job(now):
-    # Compute local wall times daily so DST changes do not shift future jobs.
-    for hour, command in [(2, "settle"), (14, "run")]:
-        when = now.replace(hour=hour, minute=0, second=0, microsecond=0)
-        if when.timestamp() > now.timestamp():
-            return when, command
-    return (now + timedelta(days=1)).replace(
-        hour=2, minute=0, second=0, microsecond=0
-    ), "settle"
-
-
-ERRORS = (*DATA_ERRORS, sqlite3.Error, OSError)
-
-
-def schedule(path, config, analyzer):
-    while True:
-        when, command = next_job(datetime.now(EASTERN))
-        log.info(
-            "Next job: %s at %s",
-            command,
-            datetime.fromtimestamp(when.timestamp(), EASTERN),
-        )
-        while (remaining := when.timestamp() - time.time()) > 0:
-            time.sleep(min(60, remaining))
-        try:
-            if execute(command, path, config, analyzer):
-                log.warning("%s completed with errors", command)
-        except ERRORS as exc:
-            log.error("%s failed: %s", command, exc)
 
 
 def main(argv=None):
@@ -141,6 +164,9 @@ def main(argv=None):
     )
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("scan", help="Show upcoming games and market prices (default)")
+    commands.add_parser(
+        "books", help="Inspect public CLOB depth and market fees without inference"
+    )
     check = commands.add_parser(
         "check", help="Validate settings and game data without writing trades"
     )
@@ -150,7 +176,11 @@ def main(argv=None):
         help="Send one potentially billable model request for the first eligible game",
     )
     for name, help_text in [
-        ("run", "Save model signals and dispatch them to enabled executors"),
+        ("run", "Forecast from basketball data and evaluate current prices"),
+        (
+            "reprice",
+            "Recheck prices with valid saved forecasts only, without model calls",
+        ),
         ("report", "Show signal decisions, execution results and settled paper ROI"),
         ("settle", "Settle paper positions using closed markets"),
         ("status", "Show the paper account balance and P&L"),
@@ -165,8 +195,12 @@ def main(argv=None):
         )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
         analyzer = None
+        if args.command == "books":
+            with requests.Session() as http:
+                return inspect_books(http, datetime.now(EASTERN).date())
         if args.command in (None, "scan"):
             return execute("scan", DB, None)
         load_dotenv(ROOT / ".env")
@@ -192,9 +226,11 @@ def main(argv=None):
                 return result if available else 1
         path = getattr(args, "db", DB)
         if args.command == "schedule":
-            return schedule(path, config, analyzer)
+            return schedule(
+                lambda job: execute(job, path, config, analyzer), config.forecast
+            )
         return execute(args.command, path, config, analyzer)
-    except ERRORS as exc:
+    except COMMAND_ERRORS as exc:
         log.error("%s", exc)
         return 1
     except KeyboardInterrupt:
